@@ -1,0 +1,3 @@
+#!/bin/bash
+# Only the matching, installed version may adjust the dock and bar.
+exec /usr/bin/python3 -IB "$HOME/.local/state/omarchy/westlands/active/desktop/profile.py"

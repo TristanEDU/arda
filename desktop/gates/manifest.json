@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "westlands.gate",
+  "name": "Arda · The Gates",
+  "version": "1.0.0",
+  "author": "TristanEDU",
+  "description": "The installed Omarchy menu framed by the valley and the old stair.",
+  "kinds": [
+    "menu",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "menu": "Entry.qml",
+    "barWidget": "Key.qml"
+  },
+  "barWidget": {
+    "displayName": "The Gates",
+    "description": "Omarchy menu",
+    "category": "Compositor",
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.menu"
+  }
+}

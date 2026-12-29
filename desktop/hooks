@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""Stage or unstage only Arda events in the user hook list. Never trust a hook."""
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+EVENTS = {"UserPromptSubmit": "running", "PermissionRequest": "approval",
+          "PostToolUse": "running", "Stop": "finished", "Interrupt": "unknown"}
+USER_ROOT = Path.home()
+TARGET = USER_ROOT/".codex/hooks.json"
+SOURCE = Path(__file__).resolve().with_name("codex_signal.py")
+PREFIX = ".local/share/westlands/signals/"
+CODE = SOURCE.read_bytes()
+ID = hashlib.sha256(CODE).hexdigest()
+SCRIPT = USER_ROOT/PREFIX/ID/"codex_signal.py"
+
+
+def entry(word):
+    # Codex supplies the full event via stdin. Discard without reading it into
+    # the bridge. No permission decision is sent, even when the Council is off.
+    command = (f'/usr/bin/cat >/dev/null; exec /usr/bin/python3 -IS '
+               f'"$HOME/{PREFIX}{ID}/codex_signal.py" {word}')
+    return {"hooks": [{"type": "command", "command": command, "timeout": 2}]}
+
+
+def main(action):
+    if TARGET.is_symlink() or TARGET.parent.is_symlink():
+        raise ValueError("Check the Codex hook location")
+    for folder in SCRIPT.parents:
+        if folder == USER_ROOT:
+            break
+        if folder.is_symlink():
+            raise ValueError("Linked signal directory. Nothing changed.")
+    if TARGET.exists() and not TARGET.is_file():
+        raise ValueError("Unexpected Codex hook location")
+    before = TARGET.read_bytes() if TARGET.exists() else None
+    obj = json.loads(before) if before is not None else {}
+    if not isinstance(obj, dict) or not isinstance(obj.get("hooks", {}), dict):
+        raise ValueError("Unexpected Codex hook file. Nothing changed.")
+    hooks = obj.setdefault("hooks", {})
+    count = 0
+    for event, word in EVENTS.items():
+        record = entry(word)
+        group = hooks.get(event, [])
+        if not isinstance(group, list):
+            raise ValueError(f"Check existing {event} configuration")
+        if group.count(record) > 1:
+            raise ValueError("Duplicate Arda hooks were preserved. Review the file first.")
+        if any(PREFIX in json.dumps(g) and g != record for g in group):
+            raise ValueError("A different Arda hook was preserved. Review it before updating.")
+        if record in group:
+            count += 1
+        if action == "stage" and record not in group:
+            hooks[event] = group + [record]
+        if action == "unstage" and record in group:
+            group.remove(record)
+            if not group:
+                del hooks[event]
+    if action == "check":
+        if count != len(EVENTS) or not SCRIPT.is_file() or SCRIPT.is_symlink() or SCRIPT.read_bytes() != CODE:
+            raise ValueError("Arda hooks are not staged at this version")
+        print("Five passive events staged. Trust is controlled by the user in /hooks.")
+        return
+    if action == "stage":
+        SCRIPT.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not SCRIPT.exists():
+            with SCRIPT.open("xb") as f:
+                f.write(CODE)
+            SCRIPT.chmod(0o400)
+        if SCRIPT.is_symlink() or SCRIPT.read_bytes() != CODE:
+            raise ValueError("Unexpected bridge contents")
+    if before is not None and json.loads(before) == obj:
+        print("No hooks changed")
+        return
+    if before is None and action != "stage":
+        return
+    TARGET.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="Westlands-hooks-", dir=TARGET.parent))
+    if before is not None:
+        (backup/"before.json").write_bytes(before)
+    staged = backup/"next.json"
+    staged.write_text(json.dumps(obj, indent=2, ensure_ascii=False)+"\n")
+    staged.chmod(0o600)
+    if (TARGET.read_bytes() if TARGET.exists() else None) != before:
+        raise ValueError("Concurrent change preserved")
+    os.replace(staged,TARGET)
+    print("Backup:", backup)
+    print("Codex events:", action, ", review with /hooks")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("stage", "unstage", "check"):
+        sys.exit("Use desktop/hooks stage|check|unstage")
+    os.umask(0o077)
+    try:
+        main(sys.argv[1])
+    except (ValueError, OSError) as exc:
+        sys.exit(f"Arda hooks — {exc}")

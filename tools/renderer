@@ -1,0 +1,70 @@
+#!/bin/bash
+# Build privately. Nothing here replaces an editor, a running renderer or a
+# frozen release. Use the official 4.4.1 SOURCE tar.xz from Godot's release.
+set -euo pipefail
+umask 077
+[[ $# -ge 1 && $# -le 2 && ${2:-trial} =~ ^(trial|control)$ ]] || {
+ echo "Usage: tools/renderer /path/to/godot-4.4.1-stable.tar.xz [trial|control]" >&2
+ exit 2
+}
+archive=$(realpath -e "$1")
+sha=f67882a70dc9e2d2efbbc9cda657f292ba05bb4c8341809c56fe054979032a93b04f9125815865efeaa269cf404010eb74f075a37faebb2a8f28be5abb706480
+cd "$(dirname "$(realpath "$0")")/.."
+shutdown_patch="$PWD/tools/renderer-finish.patch"
+mkdir -p runtime
+target=$(mktemp -d "$PWD/runtime/renderer-${2:-trial}.XXXXXXXX")
+echo "$target"
+cd "$target"
+cp -L --reflink=auto -- "$archive" source.tar.xz
+echo "$sha  source.tar.xz" >source.sum
+sha512sum -c source.sum
+bsdtar -xf source.tar.xz
+src="$target/godot-4.4.1-stable"
+if [[ ${2:-trial} == trial ]];then
+ # Wake sleepers once the low priority queue has drained on quit.
+ # The patch is local to these pinned sources. See tests/pool_shutdown.
+ patch --fuzz=0 --batch -d "$src" -p1 <"$shutdown_patch"
+ # The registry and seat roundtrips must finish on the initializing
+ # thread before the event thread starts consuming the same queue.
+ python3 -IB - "$src/platform/linuxbsd/wayland/wayland_thread.cpp" <<'PY'
+from pathlib import Path
+import sys
+source=Path(sys.argv[1])
+original=source.read_text()
+start='\tevents_thread.start(_poll_events_thread, &thread_data);\n'
+first=start+'\n\twl_registry = wl_display_get_registry(wl_display);'
+last='\tinitialized = true;\n\treturn OK;'
+if original.count(first)!=1 or original.count(last)!=1:
+    sys.exit('Unexpected Wayland initialization sequence')
+updated=original.replace(start+'\n','',1).replace(last,'\tinitialized = true;\n'+start+'\treturn OK;')
+if updated.count(start)!=1 or updated.index('libdecor_new(')>updated.index(start):
+    sys.exit('Unexpected thread order')
+source.write_text(updated)
+PY
+fi
+if [[ -n ${WESTLANDS_SCONS:-} ]];then
+ build=$(realpath -e "$WESTLANDS_SCONS")
+else
+ uv venv "$target/kit"
+ uv pip install --python "$target/kit/bin/python" SCons==4.9.1
+ build="$target/kit/bin/scons"
+fi
+"$build" --version >"$target/scons.txt"
+grep -Fq 'v4.9.1.' "$target/scons.txt"
+cd "$src"
+export GIT_CEILING_DIRECTORIES="$target"
+modules=(bcdec freetype gdscript glslang godot_physics_2d godot_physics_3d jpg mbedtls
+         navigation noise ogg regex svg text_server_adv vorbis webp)
+options=(platform=linuxbsd target=template_release arch=x86_64 optimize=speed
+         modules_enabled_by_default=no wayland=yes x11=no opengl3=no openxr=no vulkan=yes)
+for module in "${modules[@]}";do options+=("module_${module}_enabled=yes");done
+printf '%s\n' "${options[@]}" >"$target/options"
+nice -n 12 "$build" -j5 "${options[@]}" >"$target/compile.log" 2>&1 || {
+ tail -18 "$target/compile.log";exit 1
+}
+cp -p -- LICENSE.txt COPYRIGHT.txt "$target/"
+install -m 700 bin/godot.linuxbsd.template_release.x86_64 "$target/godot"
+cd "$target"
+./godot --version
+sha256sum godot | tee engine.sum
+echo "Private renderer built in $target"

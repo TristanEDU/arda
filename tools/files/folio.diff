@@ -1,0 +1,198 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -81,7 +81,7 @@
+ qt_add_resources(folio_core "folio_assets"
+   PREFIX "/"
+   BASE src
+-  FILES src/omarchy.svg ${folio_i18n_files}
++  FILES src/omarchy.svg src/archive-ink.frag.qsb ${folio_i18n_files}
+ )
+
+ add_executable(folio src/main.cpp)
+--- a/src/theme.h
++++ b/src/theme.h
+@@ -7,12 +7,14 @@
+ #include <QObject>
+ #include <QProcess>
+ #include <QTimer>
++#include <QUrl>
+
+ // The Omarchy palette, followed live. A file manager draws far more surface
+ // than a one-tool app, so it reads the whole colors.toml rather than only the
+ // accent, and the Material style flips with the theme's light or dark mode.
+ class Theme : public QObject {
+     Q_OBJECT
++    Q_PROPERTY(QUrl archiveDoor READ archiveDoor NOTIFY changed)
+     Q_PROPERTY(QColor accent READ accent NOTIFY changed)
+     Q_PROPERTY(QColor accentForeground READ accentForeground NOTIFY changed)
+     Q_PROPERTY(QColor background READ background NOTIFY changed)
+@@ -51,6 +53,7 @@
+                    const QString &events = {});
+     ~Theme() override;
+
++    QUrl archiveDoor() const { return m_door; }
+     QColor accent() const { return color("accent"); }
+     QColor accentForeground() const { return m_accentForeground; }
+     QColor background() const { return color("background"); }
+@@ -105,6 +108,7 @@
+     bool eventFilter(QObject *watched, QEvent *event) override;
+
+     QString m_directory;
++    QUrl m_door;
+     QHash<QString, QColor> m_colors;
+     bool m_light = false;
+     QColor m_lighterBackground;
+--- a/src/theme.cpp
++++ b/src/theme.cpp
+@@ -231,7 +231,7 @@
+     // Themes' own dim foregrounds are often too faint for small text, so derive a
+     // secondary color by mixing the foreground toward the background, keeping
+     // roughly a 4.5:1 contrast for metadata and labels.
+-    m_secondaryForeground = mix(bg, fg, 0.68);
++    m_secondaryForeground = mix(bg, fg, m_door.isEmpty() ? 0.68 : 0.86);
+     // A tooltip is a small surface over the pane: darker in light themes,
+     // lighter in dark ones, lifted just enough to read as a card.
+     const QColor tipBase = m_light ? darkBackground() : m_lighterBackground;
+@@ -248,11 +248,29 @@
+     // A theme switch replaces symlinks and files, so watch the parents too and
+     // re-arm after every change. Watching the nearest existing ancestor means
+     // installing Omarchy later works without restarting the app.
++    const QString study = QDir::cleanPath(m_directory + "/../westlands");
+     armPathWatch(m_watcher, {m_directory, m_directory + "/theme", m_directory + "/theme/colors.toml",
+-                             m_directory + "/theme/shell.toml"}, true);
++                             m_directory + "/theme/shell.toml", m_directory + "/theme.name", study}, true);
+
+     const Palette palette = readPalette(m_directory + "/theme/colors.toml");
+-    if (palette.colors != m_colors || palette.light != m_light) {
++    // Only the matching desktop artwork and calibrated palette. Do not
++    // alter any file dialog, a light theme, plain mode or older releases.
++    QUrl door;
++    QFile name(m_directory + "/theme.name");
++    if (QGuiApplication::desktopFileName() == "folio" && !palette.light &&
++        palette.colors.value("background") == QColor("#0c191b") &&
++        palette.colors.value("foreground") == QColor("#e8dfc6") &&
++        palette.colors.value("accent") == QColor("#edc478") &&
++        !QFileInfo::exists(study + "/plain") && name.open(QIODevice::ReadOnly) &&
++        name.read(64).trimmed() == "lord-of-the-rings") {
++        const QString root = QDir::homePath() + "/.local/share/westlands/releases/";
++        const QString path = QFileInfo(study + "/active/art/archive-door.png").canonicalFilePath();
++        if (path.startsWith(root) && QRegularExpression("^[a-f0-9]{40}/art/archive-door[.]png$")
++                .match(path.mid(root.size())).hasMatch())
++            door = QUrl::fromLocalFile(path);
++    }
++    if (palette.colors != m_colors || palette.light != m_light || door != m_door) {
++        m_door = door;
+         m_colors = palette.colors;
+         m_light = palette.light;
+         recomputeColors();
+--- a/src/Main.qml
++++ b/src/Main.qml
+@@ -158,6 +158,35 @@
+             next.focusView()
+     }
+
++    // Draw the river as soon as the window exists. All interactive
++    // children remain behind Folio's native size and input guard.
++    Loader {
++        anchors.fill: parent
++        anchors.topMargin: Math.round(60 * theme.textScale)
++        anchors.leftMargin: sidebar.width + 1
++        active: !chooser && !!theme.archiveDoor && theme.archiveDoor.toString().length > 0
++        enabled: false
++        sourceComponent: Item {
++            Image {
++                id: engraving
++                visible: false
++                source: theme.archiveDoor
++                smooth: true
++                // Decode the first plate before mapping. Changing this
++                // property after the first swap reloads the same image.
++                asynchronous: false
++                mipmap: true
++            }
++            ShaderEffect {
++                visible: engraving.status === Image.Ready
++                anchors.fill: parent
++                property var plate: engraving
++                property vector2d windowSize: Qt.vector2d(width, height)
++                fragmentShader: "qrc:/archive-ink.frag.qsb"
++            }
++        }
++    }
++
+     Item {
+         anchors.fill: parent
+         enabled: win.settled
+--- a/src/PreviewPane.qml
++++ b/src/PreviewPane.qml
+@@ -249,7 +249,8 @@
+             Rectangle {
+                 anchors.fill: parent
+                 visible: pane.listed
+-                color: theme.background
++                color: theme.archiveDoor && theme.archiveDoor.toString().length
++                     ? Qt.alpha(theme.background, .45) : theme.background
+                 border.width: 1
+                 border.color: Qt.alpha(theme.foreground, 0.12)
+                 clip: true
+--- a/src/FileTile.qml
++++ b/src/FileTile.qml
+@@ -207,7 +207,33 @@
+              + "Q4.5 88.5 4.5 " + (88.5 - r) + "Z"
+     }
+
+-    // Folders are a plain card, nothing on it; the name below says the rest.
++    // Four leather packets for real directories. The image only fills
++    // the existing path. Names, hover, drag, drop and selection stay native.
++    Loader {
++        id: packet
++        visible: false
++        active: tile.isDir && !!theme.archiveDoor && theme.archiveDoor.toString().length > 0
++        sourceComponent: Image {
++            width: 128
++            height: 92
++            visible: false
++            readonly property int stamp: {
++                // The mark follows the folder when the list is sorted.
++                if (tile.name === "Pictures") return 1
++                if (tile.name === "Work") return 0
++                let value = 2166136261
++                for (let i = 0; i < tile.name.length; ++i)
++                    value = Math.imul(value ^ tile.name.charCodeAt(i), 16777619)
++                return value >>> 30
++            }
++            source: theme.archiveDoor.toString().replace(/archive-door[.]png$/, "holdings.png")
++            sourceClipRect: Qt.rect((stamp%2)*768+2, Math.floor(stamp/2)*512+2, 764, 508)
++            asynchronous: true
++            smooth: true
++            mipmap: true
++        }
++    }
++    readonly property bool embossed: !!packet.item && packet.item.status === Image.Ready
+     Component {
+         id: folderArt
+
+@@ -216,9 +242,23 @@
+             height: 92
+             preferredRendererType: Shape.CurveRenderer
+             ShapePath {
++                fillItem: tile.embossed ? packet.item : null
++                // ShapePath maps native texels, independently of Image.width.
++                // On Wayland the monitor can report 2 while our window is at 1.25.
++                readonly property real px: tile.Window.window?.devicePixelRatio ?? 1
++                fillTransform: Qt.matrix4x4(120*px/764, 0, 0, 4, 0, 89*px/508, 0, 0,
++                                           0, 0, 1, 0, 0, 0, 0, 1)
+                 fillColor: tile.current || tile.dropLit ? Qt.tint(theme.folderFill, Qt.alpha(theme.accent, 0.3))
+                     : hover.hovered ? Qt.tint(theme.folderFill, Qt.alpha(theme.foreground, 0.06))
+                     : theme.folderFill
++                strokeColor: "transparent"
++                strokeWidth: 0
++                PathSvg { path: tile.folderPath(tile.iconRadius) }
++            }
++            ShapePath {
++                fillColor: !tile.embossed ? "transparent"
++                    : tile.current || tile.dropLit ? Qt.alpha(theme.accent, .23)
++                    : hover.hovered ? Qt.alpha(theme.foreground, .085) : "transparent"
+                 strokeColor: tile.current || tile.cursor || tile.dropLit ? theme.accent : "transparent"
+                 strokeWidth: tile.dropLit ? 2.5 : tile.current ? 1.5 : 1
+                 joinStyle: tile.iconRadius > 0 ? ShapePath.RoundJoin : ShapePath.MiterJoin

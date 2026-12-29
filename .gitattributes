@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.diff -text
+*.patch -text
+*.jpg binary
+*.png binary
+*.webp binary
+*.gd linguist-language=GDScript
+*.uid linguist-generated
+*.import linguist-generated
+media.sha256 linguist-generated
+
+# Preserve upstream license whitespace exactly.
+OFL*.txt -whitespace
+licenses/CC-BY-NC-4.0.txt -whitespace

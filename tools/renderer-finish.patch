@@ -1,0 +1,29 @@
+--- a/core/object/worker_thread_pool.cpp
++++ b/core/object/worker_thread_pool.cpp
+@@ -549,5 +549,16 @@
+-			if (!p_thread_data->pre_exited_languages) {
+-				if (!task_queue.first() && !low_priority_task_queue.first()) {
+-					p_thread_data->pre_exited_languages = true;
+-					runlevel_data.pre_exit_languages.num_idle_threads++;
+-					control_cond_var.notify_all();
++			// The scheduler holds task_mutex here and when removing a task.
++			// A worker accepting more work must report idle again afterwards.
++			const bool empty = !task_queue.first() && !low_priority_task_queue.first();
++			if (!empty && p_thread_data->pre_exited_languages) {
++				p_thread_data->pre_exited_languages = false;
++				runlevel_data.pre_exit_languages.num_idle_threads--;
++			} else if (empty && !p_thread_data->pre_exited_languages) {
++				p_thread_data->pre_exited_languages = true;
++				runlevel_data.pre_exit_languages.num_idle_threads++;
++				// Workers without a low-priority slot can have gone back to
++				// sleep during the drain. Let each observe the empty queues.
++				for (ThreadData &peer : threads) {
++					if (!peer.pre_exited_languages && !peer.signaled) {
++						peer.signaled = true;
++						peer.cond_var.notify_one();
++					}
+@@ -554,0 +566 @@
++				control_cond_var.notify_all();
+@@ -792 +804 @@
+-	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size()) {
++	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size() || task_queue.first() || low_priority_task_queue.first()) {

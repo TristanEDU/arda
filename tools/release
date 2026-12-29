@@ -1,0 +1,206 @@
+#!/usr/bin/python3 -IB
+"""Offline release tools. Build from one Git commit and three pinned input lists."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from preview.bundle import (Problem, require, digest, plain, relative, write_inventory,
+                            verify, SHA, VERSION)
+
+LOCKS = ("media.sha256", "imports.sha256", "runtime.sha256")
+BINARIES = {"runtime/godot", "runtime/renderer/godot", "runtime/bin/arda", "runtime/folio"}
+DOCS = {"README.md", "NOTICE.md", "ASSETS.md", "LICENSE", "CHANGELOG.md",
+        "SECURITY.md", "CONTRIBUTING.md", "VERSION", "arda", "desktop.jpg",
+        "Council.qml", "Roads.qml", "Almanac.qml", "Folio.qml", *LOCKS}
+TREES = {"art", "desktop", "docs", "licenses", "preview", "study", "theme", "tools", "tests"}
+GIT = {".gitignore", ".gitattributes"}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT).decode().strip()
+
+
+def locked_files(root):
+    seen = {}
+    for lock in LOCKS:
+        for row in (root / lock).read_text().splitlines():
+            checksum, name = row.split("  ", maxsplit=1)
+            path = relative(name)
+            require(name not in seen and SHA.fullmatch(checksum), f"Invalid checksum entry {name}")
+            if lock == "media.sha256":
+                require((path.parts[0] in ("art", "desktop", "theme", "study") or name == "desktop.jpg")
+                        and not any(s.startswith(".") for s in path.parts), f"Invalid media path {path}")
+            elif lock == "imports.sha256":
+                require(name.startswith("study/.godot/imported/") or
+                        name in ("study/.godot/uid_cache.bin", "study/.godot/global_script_class_cache.cfg"),
+                        f"Invalid engine import {name}")
+            else:
+                require(name in BINARIES | {"runtime/renderer/LICENSE.txt", "runtime/renderer/COPYRIGHT.txt"},
+                        f"Unknown executable input {name}")
+            seen[name] = checksum
+    return seen
+
+
+def safe_parent(base, path):
+    for folder in path.parents:
+        if folder == base:
+            break
+        require(not folder.is_symlink(), f"Linked folder at {folder}")
+
+
+def check(path, sha):
+    require(path.is_file(), f"Missing input {path}. See docs/build.md.")
+    plain(path)
+    require(digest(path) == sha, f"Input differs from lock — {path}")
+
+
+def retrieve(base, dest, locks):
+    base = base.resolve(strict=True)
+    count = 0
+    for name, sha in locks.items():
+        src, target = base / name, dest / name
+        safe_parent(dest, target)
+        if target.exists() or target.is_symlink():
+            check(target, sha)
+            continue
+        safe_parent(base, src)
+        check(src, sha)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            with src.open("rb") as ref:
+                shutil.copyfileobj(ref, stream, length=1024**2)
+        try:
+            check(tmp, sha)
+            tmp.chmod(0o755 if name in BINARIES else 0o644)
+            os.link(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        count += 1
+    print(f"{len(locks)} locked inputs verified, {count} materialized")
+
+
+def sources():
+    require(not git("status", "--porcelain", "--untracked-files=all"),
+            "Commit or set aside pending source changes first")
+    files = git("ls-files", "-z").rstrip("\0").split("\0")
+    # Ship neither Git history nor build caches. The first release is a
+    # small source repository with separately licensed media in its asset.
+    allowed = []
+    locks = locked_files(ROOT)
+    for name in files:
+        path = relative(name)
+        if name in GIT or path.parts[0] == ".github":
+            continue
+        require(name in DOCS or path.parts[0] in TREES, f"Check new source path {name}")
+        require(not any(part.startswith(".") for part in path.parts), f"Hidden file {name}")
+        require(name not in locks and not name.startswith(("art/", "study/.godot/", "runtime/")),
+                f"Remove locked input {name} from the source repository")
+        require(plain(ROOT / path).st_size < 20 * 1024**2, f"Unexpected large file {name}")
+        allowed.append(name)
+    return allowed
+
+
+def stage(output):
+    files = sources()
+    revision = git("rev-parse", "HEAD")
+    stamp = int(git("show", "-s", "--format=%ct", revision))
+    name = (ROOT / "VERSION").read_text().strip()
+    require(VERSION.fullmatch(name), "Unexpected version")
+    folder = f"arda-{name}-linux-x86_64"
+    out = output / folder
+    out.mkdir()
+    # Extract committed blobs and modes, ignoring local metadata.
+    with tempfile.TemporaryFile() as handle:
+        subprocess.run(["git", "archive", "--format=tar", revision, "--", *files],
+                       cwd=ROOT, stdout=handle, check=True)
+        handle.seek(0)
+        subprocess.run(["bsdtar", "-x", "-C", out, "-f", "-"], stdin=handle, check=True)
+    retrieve(ROOT, out, locked_files(out))
+    if (out / "runtime/folio").exists():
+        shutil.copyfile(out / "tools/files/LICENSE", out / "runtime/Folio.LICENSE")
+    for file in ("Roads.qml", "Folio.qml", "Almanac.qml"):
+        shutil.copyfile(out / file, out / "theme" / file)
+    for src, dest in [("Council.qml", "shell.qml"), ("desktop/westlands", "westlands"),
+                      ("desktop/first-leaf.jpg", "backgrounds/0-study.jpg")]:
+        shutil.copyfile(out / src, out / "theme" / dest)
+    (out / "theme/westlands").chmod(0o755)
+    (out / "revision").write_text(revision + "\n")
+    # The private templates have their own runtime hash allowlists as well.
+    subprocess.run([sys.executable, "-IB", out / "desktop/layer.py", "--verify-template"], check=True)
+    require((out / "licenses/Godot.txt").read_bytes() ==
+            (out / "runtime/renderer/LICENSE.txt").read_bytes(), "Godot license mismatch")
+    require((out / "licenses/Godot-third-party.txt").read_bytes() ==
+            (out / "runtime/renderer/COPYRIGHT.txt").read_bytes(), "Godot notice mismatch")
+    write_inventory(out)
+    bundle = verify(out, revision=revision)
+    print(f"Staged {len(bundle.files)} files, {bundle.size/1024**2:.1f} MiB at {revision}")
+    return out, stamp
+
+def publish_file(source, output):
+    target = output / source.name
+    require(not target.exists() and not target.is_symlink(), f"Refusing to replace {target}")
+    os.link(source, target)
+
+
+def build(output):
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".building-", dir=output) as work:
+        local = Path(work)
+        out, stamp = stage(local)
+        archive = local / (out.name + ".tar.zst")
+        env = dict(os.environ, LC_ALL="C", TZ="UTC")
+        env.pop("TAR_OPTIONS", None)
+        env.pop("ZSTD_CLEVEL", None)
+        with archive.open("xb") as handle:
+            # zstd's single-thread mode also avoids hardware-dependent worker counts.
+            tar = ["tar", "--format=gnu", "--sort=name", "--owner=0", "--group=0",
+                   "--numeric-owner", "--mode=u+rwX,go+rX,go-w", "--hard-dereference",
+                   "--mtime=@" + str(stamp), "-cf", "-", out.name]
+            with subprocess.Popen(tar, cwd=local, stdout=subprocess.PIPE, env=env) as writer:
+                try:
+                    subprocess.run(["zstd", "-q", "--single-thread", "-10", "-c"],
+                                   stdin=writer.stdout, stdout=handle, env=env, check=True)
+                finally:
+                    writer.stdout.close()
+                require(writer.wait() == 0, "Unable to create archive")
+        require(archive.stat().st_size < 2 * 1024**3, "Release asset exceeds the GitHub size limit")
+        subprocess.run(["zstd", "-q", "--test", archive], check=True)
+        sumfile = local / "SHA256SUMS"
+        sumfile.write_text(digest(archive) + "  " + archive.name + "\n")
+        require(not (output / sumfile.name).exists(), "Choose an empty output directory")
+        publish_file(archive, output)
+        publish_file(sumfile, output)
+        print(f"Ready for local verification — {output / archive.name}")
+        print(sumfile.read_text(), end="")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="command", required=True)
+    modes.add_parser("restore", help="recover pinned inputs from an extracted preview").add_argument(
+        "folder", type=Path)
+    modes.add_parser("check", help="check pinned inputs in this checkout")
+    modes.add_parser("build", help="build a verified preview tarball").add_argument(
+        "output", type=Path)
+    args = parser.parse_args()
+    if args.command == "build":
+        build(args.output)
+    else:
+        retrieve(args.folder if args.command == "restore" else ROOT, ROOT, locked_files(ROOT))
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        main()
+    except (Problem, OSError, subprocess.SubprocessError, ValueError) as error:
+        sys.exit(f"Arda builder — {error}")

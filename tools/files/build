@@ -1,0 +1,56 @@
+#!/bin/bash
+# Rebuild an optional local Files client. Never install into /usr, change
+# desktop entries, claim portal activation or change an Omarchy shortcut.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(readlink -f "$0")")/../.."
+case ${1:-} in ""|--test) ;; *) echo "Usage: tools/files/build [--test]" >&2; exit 2;; esac
+[[ $(pacman -Q folio) == "folio 0.8.7-1" &&
+   $(pacman -Q qt6-declarative) == "qt6-declarative 6.12.1-1" &&
+   $(pacman -Q qt6-base) == "qt6-base 6.12.1-1" ]] || {
+ echo "The installed Files or Qt changed. Keep using the packaged client." >&2
+ exit 1
+}
+root="$PWD"
+work="$root/runtime/files"
+mkdir -p "$work"
+mirrors="$work/sources"
+mkdir -p "$mirrors"
+room=$(mktemp -d "$work/compile.XXXXXXXX")
+printf '%s\n' "$room"
+fetch(){
+ local dest="$mirrors/$1" sum="$2" url="$3"
+ if ! echo "$sum  $dest" | sha256sum --check --status 2>/dev/null;then
+   curl -qfsSL --max-time 100 --proto '=https' --proto-redir '=https' -o "$room/download" "$url"
+   echo "$sum  $room/download" | sha256sum -c
+   mv -T "$room/download" "$dest"
+ fi
+ echo "$sum  $dest" | sha256sum -c
+}
+src="folio-0.8.7.tar.gz"
+qt="qt6-shadertools-6.12.1-1-x86_64.pkg.tar.zst"
+fetch "$src" a86ef55981056b302e5bf60cf2070c68ebd974c3077f47fd0e39a6c343278970 \
+ https://codeload.github.com/omacom/folio/tar.gz/refs/tags/v0.8.7
+fetch "$qt" 53960893cfd4e8e73733428cb45cdc850cafcb83b994aaac8cdddf5b7765a8fe \
+ "https://archive.archlinux.org/packages/q/qt6-shadertools/$qt"
+cd "$room"
+bsdtar -xf "$mirrors/$qt" usr/lib/qt6/bin/qsb 'usr/lib/libQt6ShaderTools.so*'
+bsdtar -xf "$mirrors/$src"
+cmp folio-0.8.7/LICENSE "$root/tools/files/LICENSE"
+patch -s --batch -p1 --fuzz=0 -d folio-0.8.7 <"$root/tools/files/folio.diff"
+cp "$root/tools/files/archive-ink.frag" folio-0.8.7/src/
+export SOURCE_DATE_EPOCH=1767225600
+LD_LIBRARY_PATH="$room/usr/lib" usr/lib/qt6/bin/qsb --glsl "100 es,120,150" \
+ -o folio-0.8.7/src/archive-ink.frag.qsb folio-0.8.7/src/archive-ink.frag
+echo 'e8753816be8df85129c08373eb91a298b36de5e7619970140a6091c999f34102  folio-0.8.7/src/archive-ink.frag.qsb' | sha256sum -c
+cmake -S folio-0.8.7 -B build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release \
+ "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$room=." >configure.log 2>&1 || { tail -18 configure.log >&2; exit 1; }
+target=folio
+if [[ ${1:-} == --test ]];then target=all;fi
+nice -n 10 cmake --build build --target "$target" -j3 >build.log 2>&1 || { tail -14 build.log >&2; exit 1; }
+if [[ ${1:-} == --test ]];then
+ "$root/tools/files/check" "$PWD/build" >test.log 2>&1 || { tail -24 test.log >&2; exit 1; }
+ tail -6 test.log
+fi
+sha256sum "$room/build/folio"
+echo "The candidate is in $room/build. The desktop is unchanged."

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Add the Arda mount to the installed Omarchy menu, or restore the stock one."""
+from pathlib import Path
+import argparse
+import filecmp
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ID = "westlands.gate"
+STOCK = "omarchy.menu"
+HOME = Path.home()
+CONFIG = HOME / ".config/omarchy"
+STATE = HOME / ".local/state/omarchy"
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE / "gates"
+DEST = CONFIG / "plugins" / ID
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def ask(*args):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=7, check=True)
+    return result.stdout.strip()
+
+
+def plugins():
+    return {p["id"]: p for p in json.loads(ask("omarchy-plugin-list","--json"))}
+
+
+def wait_for(expected):
+    for _ in range(38):
+        if expected(plugins()):
+            return
+        time.sleep(.1)
+    raise ValueError("Omarchy did not confirm the menu change")
+
+
+def active(items, key):
+    return items.get(key,{}).get("enabled") is True
+
+
+def is_original(items):
+    return active(items,STOCK) and not any(p.get("clonedFrom")==STOCK and p.get("enabled")
+                                          for p in items.values())
+
+
+def is_installed(items):
+    return active(items,ID) and items[ID].get("clonedFrom")==STOCK and not active(items,STOCK)
+
+
+def matching():
+    files = set(p.name for p in SOURCE.iterdir())
+    return (DEST.is_dir() and not DEST.is_symlink() and
+            files==set(p.name for p in DEST.iterdir()) and
+            all((DEST/f).is_file() and not (DEST/f).is_symlink() and
+                filecmp.cmp(SOURCE/f,DEST/f,shallow=False) for f in files))
+
+
+def idle():
+    require(ask("omarchy-shell","lock","isLocked")=="false","Omarchy is locked or unavailable")
+    layers = json.loads(ask("hyprctl","-j","layers"))
+    def menu(x):
+        if isinstance(x,dict):
+            return x.get("namespace")=="omarchy-menu" or any(map(menu,x.values()))
+        return isinstance(x,list) and any(map(menu,x))
+    require(not menu(layers),"Close the open Omarchy menu first")
+
+
+def backup():
+    name = Path(tempfile.mkdtemp(prefix="westlands-gate.",dir=STATE))
+    shutil.copyfile(CONFIG/"shell.json",name/"shell.json")
+    print("Previous menu settings saved in",name)
+    return name
+
+
+def disable():
+    ask("omarchy-plugin-disable",ID)
+    wait_for(is_original)
+    print("Original Omarchy menu restored")
+
+
+def apply():
+    require((STATE/"current/theme.name").read_text().strip()=="lord-of-the-rings",
+            "Select Lord of the Rings before installing the gates")
+    ask("omarchy-plugin-validate",str(SOURCE))
+    present = plugins()
+    require(STOCK in present and present[STOCK].get("firstParty"),"Stock menu unavailable")
+    require(not DEST.is_symlink(),"The local menu is a link. Leaving it alone.")
+    if DEST.exists():
+        require(matching(),"Local menu files differ. Leaving them alone.")
+        if is_installed(present):
+            print("Arda already frames the Omarchy menu")
+            return
+    require(is_original(present),"The stock menu is disabled or another clone is in use")
+    require(ID not in present or present[ID].get("clonedFrom")==STOCK,
+            "A different plugin has the same name")
+    idle()
+    save = backup()
+    staged = False
+    enabling = False
+    try:
+        if not DEST.exists():
+            DEST.parent.mkdir(parents=True,exist_ok=True)
+            folder=Path(tempfile.mkdtemp(prefix=".westlands-",dir=DEST.parent))
+            try:
+                shutil.copytree(SOURCE,folder,dirs_exist_ok=True)
+                ask("omarchy-plugin-validate",str(folder))
+                require(not DEST.exists() and not DEST.is_symlink(),"Menu directory changed")
+                folder.rename(DEST)
+                staged = True
+            finally:
+                if folder.exists():
+                    shutil.rmtree(folder)
+        ask("omarchy-shell","shell","rescanPlugins")
+        wait_for(lambda items: items.get(ID,{}).get("clonedFrom")==STOCK)
+        require(is_original(plugins()) and matching(),"Menu changed while staging")
+        idle()
+        enabling = True
+        ask("omarchy-plugin-enable",ID)
+        wait_for(is_installed)
+    except BaseException:
+        if enabling and active(plugins(),ID):
+            disable()
+        if staged and matching() and is_original(plugins()):
+            shutil.move(str(DEST),str(save/"unused"))
+            ask("omarchy-shell","shell","rescanPlugins")
+        raise
+    print("The installed Omarchy menu now uses the Gates of Arda")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command",choices=["install","check","restore"])
+    args=parser.parse_args()
+    if args.command=="check":
+        require(is_installed(plugins()) and matching(),"The Arda gate is not active or was edited")
+        print("Arda menu files and Omarchy registration match")
+        return
+    os.umask(0o077)
+    require((CONFIG/"shell.json").is_file() and ask("omarchy-shell","shell","ping")=="ok",
+            "Omarchy shell is not ready")
+    with (STATE/"westlands/gate.lock").open("a") as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command=="install":
+            apply()
+        else:
+            present=plugins()
+            require(is_original(present) or is_installed(present),
+                    "Another menu is active. Leaving it alone.")
+            if not DEST.exists() and is_original(present):
+                print("Original menu already active")
+                return
+            require(matching(), "Edited menu files preserved. Review the installed plugin first.")
+            idle()
+            save = backup()
+            if is_installed(present):
+                disable()
+            require(is_original(plugins()) and matching(), "Menu changed during recovery")
+            shutil.move(str(DEST), str(save/"retired-menu"))
+            ask("omarchy-shell","shell","rescanPlugins")
+            print("Original menu restored. The retired plugin was kept with its backup.")
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,OSError,subprocess.SubprocessError) as e:
+        sys.exit(str(e))

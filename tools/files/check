@@ -1,0 +1,16 @@
+#!/bin/bash
+# Offscreen upstream Qt suites, including real file IO and chooser requests.
+set -euo pipefail
+build=$(realpath "${1:?compiled directory}")
+[[ $build == "$PWD/build" && -x "$build/test_ui" ]]
+# The production binary contains no absolute build directory. Qt Test's
+# QFINDTESTDATA resolves the remapped __FILE__ relative to the test cwd.
+if [[ ! -e "$build/folio-0.8.7" ]];then ln -s ../folio-0.8.7 "$build/folio-0.8.7";fi
+[[ $(realpath "$build/folio-0.8.7") == "$PWD/folio-0.8.7" ]]
+temp=$(mktemp -d "$XDG_RUNTIME_DIR/study-test.XXXXXXXX")
+trap 'python3 -IB -c "import sys,shutil;shutil.rmtree(sys.argv[1])" "$temp"' EXIT
+mkdir "$temp"/{home,empty,watch,config,data,cache,state,tmp}
+env -i HOME="$temp/home" PATH=/usr/bin LANG=C.UTF-8 TMPDIR="$temp/tmp" XDG_RUNTIME_DIR="$temp" \
+ XDG_CONFIG_HOME="$temp/config" XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache" XDG_DATA_HOME="$temp/data" \
+ PULSE_SERVER="unix:$temp/no-pulse" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$temp/no-system" GSETTINGS_BACKEND=memory \
+ nice -n 8 timeout -k 5 320 dbus-run-session -- ctest --test-dir "$build" --timeout 100 --output-on-failure

@@ -1,0 +1,16 @@
+#!/bin/bash
+# No live session or user settings are used by either test suite.
+set -euo pipefail
+umask 077
+cd "$(dirname "$(realpath "$0")")/.."
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+for suite in desktop tests;do
+ env -i HOME="$temp" XDG_RUNTIME_DIR="$temp" PATH=/usr/bin LANG=C.UTF-8 \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$temp/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$temp/no-system" \
+  python3 -IB -m unittest discover -s "$suite" -p 'test_*.py'
+done
+for entry in theme/75-westlands desktop/westlands desktop/arda/build tools/renderer tools/files/{build,check};do
+ bash -n "$entry"
+done
+./arda --version

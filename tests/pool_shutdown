@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -IB
+"""Exercise shutdown with queued work on private headless templates only."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import time
+
+parser=argparse.ArgumentParser()
+parser.add_argument("renderer",type=Path)
+parser.add_argument("--prior",action="store_true",help="Stop at the first reproduced timeout")
+parser.add_argument("--loops",type=int,default=1)
+args=parser.parse_args()
+renderer=args.renderer.resolve(strict=True)
+repo=Path(__file__).resolve().parents[1]
+assert renderer.is_relative_to(repo/"runtime") and 0<args.loops<=25
+with tempfile.TemporaryDirectory(prefix="pool-",dir=repo/"runtime") as name:
+    root=Path(name)
+    env=dict(HOME=name,XDG_CONFIG_HOME=name,XDG_CACHE_HOME=name,XDG_DATA_HOME=name,XDG_RUNTIME_DIR=name,
+             DBUS_SESSION_BUS_ADDRESS="unix:path="+name+"/none",PATH="/usr/bin",LANG="C.UTF-8")
+    (root/".godot").mkdir()
+    (root/".godot/global_script_class_cache.cfg").write_text("list=Array[Dictionary]([])\n")
+    (root/"pool.gd").write_text("""extends SceneTree
+
+func _initialize():
+ call_deferred("exercise")
+
+func exercise():
+ var args=OS.get_cmdline_user_args()
+ var items=int(args[0])
+ var lag=int(args[1])
+ for i in items:
+  WorkerThreadPool.add_task(Callable(OS,"delay_msec").bind(lag),false)
+ print("DRAIN ",items)
+ quit()
+""")
+    count=0
+    times=[]
+    for cycle in range(args.loops):
+        for workers,jobs,delay in [(4,0,60),(4,1,90),(4,4,75),(2,6,45),(4,12,21),(8,22,28),(4,64,4),(4,7,34),(4,0,60)]:
+            (root/"project.godot").write_text(f"""config_version=5
+
+[application]
+config/name="Arda pool test"
+run/flush_stdout_on_print=true
+
+[threading]
+worker_pool/max_threads={workers}
+""")
+            command=[str(renderer),"--headless","--path",name,"--script","pool.gd","--",str(jobs),str(delay)]
+            before=time.monotonic()
+            with sp.Popen(command,cwd=name,env=env,stdout=sp.PIPE,stderr=sp.STDOUT) as child:
+                try:
+                    out=child.communicate(timeout=3)[0].decode()
+                except sp.TimeoutExpired:
+                    child.terminate()
+                    try:out=child.communicate(timeout=1)[0].decode()
+                    except sp.TimeoutExpired:
+                        child.kill()
+                        out=child.communicate()[0].decode()
+                    if args.prior and jobs>1 and f"DRAIN {jobs}" in out and count>=2:
+                        print(json.dumps(dict(workers=workers,jobs=jobs,delay_ms=delay,prior_timeout_s=3,controls=count)))
+                        raise SystemExit(0)
+                    raise SystemExit(f"Timeout with {jobs} on {workers}: {out[-460:]}")
+            elapsed=time.monotonic()-before
+            if child.returncode or "ERROR:" in out or f"DRAIN {jobs}" not in out:
+                raise SystemExit(out[-620:])
+            limit=max(1,int(.3*workers))
+            assert elapsed*1000>=(jobs//limit)*delay*.90,(elapsed,jobs,workers)
+            count+=1
+            times.append(round(elapsed,3))
+    print(json.dumps(dict(clean=count,max_s=max(times),workers=[2,4,8],max_jobs=64)))
+    if args.prior:raise SystemExit("Could not reproduce on the prior worker pool")

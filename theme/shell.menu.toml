@@ -1,0 +1,10 @@
+background = "#102324"
+background-alpha = 0.96
+text = "#f6e8c8"
+scrim = "#041011"
+scrim-alpha = 0.62
+selected-background = "#c78b3c"
+selected-background-alpha = 0.21
+selected-text = "#ffdf95"
+selected-border = "#e7bd72"
+selected-border-alpha = 0.76

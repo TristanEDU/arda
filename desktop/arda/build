@@ -1,0 +1,24 @@
+#!/bin/bash
+# Build once for the release. The live entrance never invokes a compiler.
+set -eu
+src=$(cd -- "$(dirname "$0")" && pwd)
+out=${1:-runtime/bin/arda}
+mkdir -p "$(dirname "$out")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+proto=$(pkg-config --variable=pkgdatadir wayland-protocols)
+for xml in "$src/wlr-layer-shell-unstable-v1.xml" "$proto/stable/xdg-shell/xdg-shell.xml" \
+    "$proto/stable/viewporter/viewporter.xml" "$proto/staging/fractional-scale/fractional-scale-v1.xml";do
+    name=$(basename "$xml" .xml)
+    wayland-scanner client-header "$xml" "$name.h"
+    wayland-scanner private-code "$xml" "$name.c"
+done
+# The protocol names a string argument after a C++ keyword.
+sed -i 's/\bnamespace\b/layer_namespace/g' wlr-layer-shell-unstable-v1.h
+cc -O2 -fPIE -c ./*.c
+cd - >/dev/null
+c++ -std=c++20 -O3 -fPIE -pie -Wall -Wextra -Wpedantic -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=3 \
+  -Wl,-z,relro,-z,now -ffile-prefix-map="$src"=arda -I"$tmp" "$src/main.cpp" "$src/scene.cpp" "$src/sound.cpp" "$tmp"/*.o -pthread \
+  -o "$tmp/arda" $(pkg-config --libs --cflags wayland-client wayland-egl egl glesv2 libpng sndfile libpulse)
+install -m755 -T "$tmp/arda" "$out"

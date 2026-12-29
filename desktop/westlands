@@ -1,0 +1,119 @@
+#!/bin/bash
+set -eu
+dir="$HOME/.config/omarchy/themes/lord-of-the-rings"
+st="$HOME/.local/state/omarchy"
+q="$dir/shell.qml"
+state="$st/westlands"
+action=${1:-start}
+if [[ $action == files || $action == files-cwd ]];then
+    # Keep the two original launchers on another theme, in plain mode or
+    # during rollback, even if the shortcut came from the previous theme.
+    if [[ ! -e $state/plain && -L $state/active && -r $st/current/theme.name &&
+          $(cat "$st/current/theme.name") == lord-of-the-rings ]];then
+        folder=$(realpath -e "$state/active" || :)
+        if [[ $folder == "$HOME/.local/share/westlands/releases/"* && ${folder##*/} =~ ^[0-9a-f]{40}$ &&
+              -r $folder/desktop/archive_client.py && -x $folder/runtime/folio ]];then
+            exec python3 -IB "$folder/desktop/archive_client.py" "$action"
+        fi
+    fi
+    exec "omarchy-launch-$action"
+fi
+if [[ $(cat "$st/current/theme.name") != lord-of-the-rings ]];then
+    # The outgoing Omarchy layer draws the incoming still over a snapshot
+    # of our background. With a live room, that snapshot is the closed door.
+    # Yield immediately, then retire this layer at the end of that reveal.
+    # Only an outgoing theme hook can take this path. Never wait on entry.
+    if [[ $action == start && $(timeout .4 qs ipc -p "$q" call fellowship departure 2>/dev/null || :) == hold ]];then
+        python3 -IB - "$st/current/background" <<'PY' || :
+import json, os, stat, subprocess, sys, time
+path = sys.argv[1]
+try:
+    link = os.lstat(path)
+    if not stat.S_ISLNK(link.st_mode) or not os.readlink(path).lower().endswith((".jpg",".jpeg",".png",".webp",".avif")):
+        sys.exit()
+    age = time.time_ns() - link.st_mtime_ns
+    if not 0 <= age <= 1_120_000_000:
+        sys.exit()
+    result = subprocess.check_output(["hyprctl","-j","getoption","animations:enabled"],timeout=.25,stderr=subprocess.DEVNULL)
+    # Omarchy Background.qml uses a 250 ms decode grace, then a
+    # Style.duration(840) reveal. The symlink follows the IPC call.
+    budget = .25 + (.84 if json.loads(result)["bool"] else 0)
+    remaining = budget - (time.time_ns()-link.st_mtime_ns)/1e9
+    if 0 < remaining <= budget:
+        time.sleep(remaining)
+except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+    pass
+PY
+        # A rapid return may already be in Omarchy's staging step. Let
+        # that writer publish its choice before we examine theme.name.
+        # The native application releases this lock before calling hooks.
+        change="${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+        if [[ -f $change && -O $change && ! -L $change ]];then
+            flock -s -w .75 6 6<"$change" || :
+        fi
+    fi
+    # A new selection may have overtaken the outgoing hook.
+    if [[ $(cat "$st/current/theme.name") == lord-of-the-rings ]];then
+        qs ipc -p "$q" call fellowship stay >/dev/null 2>&1 || :
+        exit 0
+    fi
+    # Never drop the Wayland transport out from under a live renderer.
+    # Its owner also handles a lost client if this hook is interrupted.
+    for _ in {1..88};do
+        if [[ $(cat "$st/current/theme.name") == lord-of-the-rings ]];then
+            qs ipc -p "$q" call fellowship stay >/dev/null 2>&1 || :
+            exit 0
+        fi
+        [[ $(timeout .55 qs ipc -p "$q" call fellowship discharge 2>/dev/null || :) == closing ]] || break
+        sleep .09
+    done
+    if [[ $(cat "$st/current/theme.name") == lord-of-the-rings ]];then
+        qs ipc -p "$q" call fellowship stay >/dev/null 2>&1 || :
+        exit 0
+    fi
+    qs kill -p "$q" >/dev/null 2>&1 || :
+    exit
+fi
+if [[ -e "$state/plain" ]];then
+    if [[ $action == toggle ]];then omarchy-menu summon root;fi
+    exit
+fi
+# Let a deployment own startup until the installation is consistent.
+if [[ $action != changed && -e "$state/deploy.lock" ]];then
+    exec 7<"$state/deploy.lock"
+    flock -sn 7 || exit 0
+    flock -u 7
+    exec 7<&-
+fi
+if [[ $action == toggle ]];then
+    qs ipc -p "$q" call fellowship toggle 2>/dev/null && exit 0
+fi
+if [[ $action == start ]];then
+    qs ipc -p "$q" call fellowship stay >/dev/null 2>&1 || :
+fi
+unset WESTLANDS_RELEASE
+if [[ -L "$state/active" ]];then
+    location=$(realpath -e "$state/active" || :)
+    if [[ "${location%/*}" == "$HOME/.local/share/westlands/releases" && ${location##*/} =~ ^[0-9a-f]{40}$ &&
+          -x "$location/runtime/godot" && -s "$location/study/project.godot" ]];then
+        export WESTLANDS_RELEASE="$location"
+    fi
+fi
+if [[ -z ${WESTLANDS_RELEASE:-} ]];then
+    if [[ $action == toggle ]];then exec omarchy-menu summon root;fi
+    exit 1
+fi
+# Avoid waiting behind the world's Vulkan frames before waking a keyboard
+# surface. The shell restores the original environment for every child.
+if [[ ! -v QT_QUICK_BACKEND ]] && grep -q WESTLANDS_PAPER_ONLY "$q"; then
+    QT_QUICK_BACKEND=software WESTLANDS_PAPER_ONLY=1 qs -n -d -p "$q"
+else
+    qs -n -d -p "$q"
+fi
+if [[ $action == toggle ]];then
+    for _ in {1..13};do
+        qs ipc -p "$q" call fellowship toggle 2>/dev/null && exit 0
+        sleep .11
+    done
+    omarchy-menu summon root
+fi
